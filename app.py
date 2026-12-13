@@ -19,7 +19,7 @@ YUA = {"User-Agent": HEADERS["User-Agent"]}
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTYNXT50"}
 YAHOO_MAP = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "SENSEX": "^BSESN"}
-LOT_FALLBACK = {"NIFTY": 75, "BANKNIFTY": 35, "FINNIFTY": 65, "MIDCPNIFTY": 120,
+LOT_FALLBACK = {"NIFTY": 65, "SENSEX": 20, "BANKNIFTY": 35, "FINNIFTY": 65, "MIDCPNIFTY": 120,
                 "RELIANCE": 500, "HDFCBANK": 550, "INFY": 300, "TCS": 175, "ICICIBANK": 700}
 
 _sess = None
@@ -635,7 +635,7 @@ def api_analyze():
     ckey = f"{symbol}|{expiry}"
     with _cache_lock:
         hit = _cache.get(ckey)
-        if hit and not force and now - hit[0] < 60:
+        if hit and not force and now - hit[0] < 15:
             return jsonify(hit[1])
     try:
         out = analyze(symbol, expiry)
@@ -645,6 +645,26 @@ def api_analyze():
     with _cache_lock:
         _cache[ckey] = (time.time(), out)
     return jsonify(out)
+
+
+
+@app.route("/api/history")
+def api_history():
+    dt_str = (request.args.get("date") or "").strip()
+    try:
+        target_d = datetime.strptime(dt_str, "%Y-%m-%d").date()
+        t1 = int(datetime(target_d.year, target_d.month, target_d.day, 0, 0).timestamp()) - 19800
+        t2 = t1 + 86400
+        h = "query2.finance." + "ya" + "hoo.com"
+        u = "https://" + h + f"/v8/finance/chart/%5ENSEI?interval=1m&period1={t1}&period2={t2}"
+        r = requests.get(u, headers=YUA, timeout=12).json()
+        res = r["chart"]["result"][0]
+        ts = res["timestamp"]
+        closes = res["indicators"]["quote"][0]["close"]
+        candles = [[ts[i], round(closes[i], 2)] for i in range(len(ts)) if closes[i] is not None]
+        return jsonify({"ok": True, "date": dt_str, "candles": candles})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
 
 
 if __name__ == "__main__":

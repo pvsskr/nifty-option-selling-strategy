@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NIFTY 50 Intraday Signal Engine</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#090d16;color:#e2e8f0;font:14px/1.45 system-ui,-apple-system,sans-serif;padding:12px;max-width:600px;margin:0 auto}
+.hdr{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#111827;border:1px solid #1f2937;border-radius:12px;margin-bottom:12px}
+.hdr h1{font-size:16px;font-weight:800;color:#60a5fa}
+.hdr small{font-size:11px;color:#94a3b8;display:block}
+.card{background:#111827;border:1px solid #1f2937;border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800}
+.b-go{background:rgba(34,197,94,.18);color:#4ade80;border:1px solid rgba(34,197,94,.5)}
+.b-wait{background:rgba(245,158,11,.18);color:#fbbf24;border:1px solid rgba(245,158,11,.5)}
+.b-stop{background:rgba(239,68,68,.18);color:#f87171;border:1px solid rgba(239,68,68,.5)}
+.sig-box{background:linear-gradient(135deg,#0f172a,#1e1b4b);border:1px solid #3b82f6;border-radius:12px;padding:14px;margin:10px 0}
+.sig-cmd{font-size:17px;font-weight:800;color:#fff;letter-spacing:.3px;margin:4px 0}
+.sig-lvl{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;text-align:center}
+.lvl{background:#090d16;border:1px solid #1e293b;border-radius:8px;padding:8px}
+.lvl span{display:block;font-size:10px;color:#94a3b8;text-transform:uppercase}
+.lvl b{font-size:14px;color:#f8fafc}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.stat{background:#090d16;border:1px solid #1e293b;border-radius:8px;padding:9px}
+.stat span{font-size:10px;color:#94a3b8;text-transform:uppercase;display:block}
+.stat b{font-size:14px}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:700;cursor:pointer}
+button.sec{background:#1f2937;color:#cbd5e1}
+button.red{background:#dc2626}
+.titem{background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:10px;margin-top:8px;font-size:12.5px}
+.titem-top{display:flex;justify-content:space-between;font-weight:700;margin-bottom:4px}
+.tmeta{color:#94a3b8;font-size:11.5px}
+
+@media print {
+  body { background: #fff !important; color: #000 !important; max-width: 100% !important; padding: 0 !important; }
+  .hdr, .card, .sig-box, .stat, .titem { background: #fff !important; color: #000 !important; border: 1px solid #cbd5e1 !important; box-shadow: none !important; }
+  .hdr h1, .row strong, .sig-cmd, .stat b, .lvl b { color: #000 !important; }
+  .tmeta, .stat span, .lvl span, .hdr small { color: #334155 !important; }
+  button { display: none !important; }
+  .badge { border: 1px solid #000 !important; color: #000 !important; background: #f1f5f9 !important; }
+}
+</style>
+</head>
+<body>
+<div class="hdr">
+  <div><h1>⚡ NIFTY 50 Signal Engine</h1><small id="upd">Connecting to live chain...</small><small id="live-cd" style="color:#4ade80;font-weight:700;margin-top:2px">⏱️ Initializing countdown...</small></div>
+  <div style="display:flex;gap:6px;align-items:center">
+    <select id="lot-sel" onchange="changeLots(this.value)" style="background:#1f2937;color:#f8fafc;border:1px solid #374151;border-radius:8px;padding:6px 8px;font-size:12px;font-weight:700">
+      <option value="1">1 Lot (65)</option>
+      <option value="2">2 Lots (130)</option>
+      <option value="3">3 Lots (195)</option>
+      <option value="4">4 Lots (260)</option>
+      <option value="5">5 Lots (325)</option>
+      <option value="6">6 Lots (390)</option>
+      <option value="7">7 Lots (455)</option>
+      <option value="8">8 Lots (520)</option>
+      <option value="9">9 Lots (585)</option>
+      <option value="10">10 Lots (650)</option>
+      <option value="11">11 Lots (715)</option>
+      <option value="12">12 Lots (780)</option>
+      <option value="13">13 Lots (845)</option>
+      <option value="14">14 Lots (910)</option>
+      <option value="15">15 Lots (975)</option>
+      <option value="16">16 Lots (1040)</option>
+      <option value="17">17 Lots (1105)</option>
+      <option value="18">18 Lots (1170)</option>
+      <option value="19">19 Lots (1235)</option>
+      <option value="20">20 Lots (1300)</option>
+      <option value="21">21 Lots (1365)</option>
+      <option value="22">22 Lots (1430)</option>
+      <option value="23">23 Lots (1495)</option>
+      <option value="24">24 Lots (1560)</option>
+      <option value="25">25 Lots (1625)</option>
+      <option value="26">26 Lots (1690)</option>
+      <option value="27">27 Lots (1755)</option>
+    </select>
+    <button onclick="resetToToday()">Refresh</button>
+  </div>
+</div>
+<div class="card">
+  <div class="row">
+    <strong style="font-size:13px;color:#93c5fd">LIVE SIGNAL STATUS</strong>
+    <span id="regime-badge" class="badge b-wait">SCANNING...</span>
+  </div>
+  <div id="signal-area" class="sig-box">
+    <div style="font-size:12px;color:#94a3b8">Waiting for NIFTY 50 data...</div>
+  </div>
+  <div class="grid2">
+    <div class="stat"><span>NIFTY Spot & ATM</span><b id="spot-atm">--</b></div>
+    <div class="stat"><span>OI Walls (Sup / Res)</span><b id="oi-walls">--</b></div>
+    <div class="stat"><span>PCR & Confidence</span><b id="pcr-conf">--</b></div>
+    <div class="stat"><span>Daily Quota (Min 2 / Max 5)</span><b id="quota-txt">0 / 5 Trades</b></div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button class="sec" onclick="manualTestSignal()">+ Simulate Signal Now</button>
+    <button style="background:#16a34a" onclick="exportPDF()">Export PDF</button>
+    <button class="red" onclick="clearToday()">Reset Day</button>
+  </div>
+</div>
+<div class="card">
+  <div class="row">
+    <strong id="log-title" style="font-size:13px;color:#93c5fd">TRADE LOG (AUTO SL / TG)</strong>
+    <div style="display:flex;gap:6px;align-items:center">
+      <input type="date" id="hist-date" style="background:#1f2937;color:#f8fafc;border:1px solid #374151;border-radius:8px;padding:4px 8px;font-size:11.5px">
+      <button class="sec" style="padding:5px 9px;font-size:11px" onclick="checkPastDate()">Check</button>
+    </div>
+  </div>
+  <div id="trade-log"><div class="tmeta" style="margin-top:8px">No trades triggered yet today.</div></div>
+</div>
+<script src="/static/nifty_engine.js"></script>
+</body>
+</html>
