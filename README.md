@@ -1,6 +1,6 @@
 # ⚡ Options Strategy Radar
 
-**A free, local options advisor that reads the live NSE market and tells you which strategy fits right now.**
+**A local options advisor that reads the live NSE market and tells you which strategy fits right now.**
 
 ![Dashboard](docs/screenshot.png)
 
