@@ -1,3 +1,4 @@
+import os
 import math
 import threading
 import time
@@ -668,4 +669,4 @@ def api_history():
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=8642, threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8642)), threaded=True)
