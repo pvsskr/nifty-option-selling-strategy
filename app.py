@@ -1,11 +1,12 @@
 import os
+import json
 import math
 import threading
 import time
 from datetime import datetime, date, timedelta
 
 import requests
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 
 app = Flask(__name__, static_folder="static")
 
@@ -14,7 +15,6 @@ HEADERS = {
                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/option-chain",
 }
 YUA = {"User-Agent": HEADERS["User-Agent"]}
 
@@ -25,41 +25,76 @@ LOT_FALLBACK = {
     "RELIANCE": 500, "HDFCBANK": 550, "INFY": 300, "TCS": 175, "ICICIBANK": 700
 }
 
-_sess = None
-_sess_lock = threading.Lock()
+UPSTOX_INSTRUMENT_MAP = {
+    "NIFTY": "NSE_INDEX|Nifty 50",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "NIFTYNXT50": "NSE_INDEX|Nifty Next 50",
+    "SENSEX": "BSE_INDEX|SENSEX",
+    "RELIANCE": "NSE_EQ|INE002A01018",
+    "HDFCBANK": "NSE_EQ|INE040A01034",
+    "ICICIBANK": "NSE_EQ|INE090A01021",
+    "INFY": "NSE_EQ|INE009A01021",
+    "TCS": "NSE_EQ|INE467B01029",
+    "SBIN": "NSE_EQ|INE062A01020",
+    "ITC": "NSE_EQ|INE154A01025",
+    "LT": "NSE_EQ|INE018A01030",
+    "AXISBANK": "NSE_EQ|INE238A01034",
+    "KOTAKBANK": "NSE_EQ|INE237A01028",
+    "BHARTIARTL": "NSE_EQ|INE397D01024",
+    "MARUTI": "NSE_EQ|INE585B01010",
+    "TATAMOTORS": "NSE_EQ|INE155A01022",
+    "ADANIENT": "NSE_EQ|INE423A01024",
+    "SUNPHARMA": "NSE_EQ|INE044A01036",
+    "BAJFINANCE": "NSE_EQ|INE296A01032",
+}
+
+YAHOO_TO_UPSTOX = {
+    "^NSEI": "NSE_INDEX|Nifty 50",
+    "^NSEBANK": "NSE_INDEX|Nifty Bank",
+    "^BSESN": "BSE_INDEX|SENSEX",
+    "NIFTY": "NSE_INDEX|Nifty 50",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "SENSEX": "BSE_INDEX|SENSEX",
+}
+
 _cache = {}
 _cache_lock = threading.Lock()
 
 
-def nse():
-    global _sess
-    with _sess_lock:
-        if _sess is None:
-            s = requests.Session()
-            s.headers.update(HEADERS)
-            try:
-                s.get("https://www.nseindia.com/", timeout=12)
-                s.get("https://www.nseindia.com/option-chain", timeout=12)
-            except requests.RequestException:
-                pass
-            _sess = s
-        return _sess
+def get_upstox_token():
+    for env_name in ("UPSTOX_ACCESS_TOKEN", "UPSTOX_TOKEN", "ACCESS_TOKEN", "UPSTOX_ANALYTICS_TOKEN"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    return ""
 
 
-def nse_get(url, params=None):
-    global _sess
-    for attempt in (1, 2):
-        try:
-            r = nse().get(url, params=params, timeout=15)
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code in (401, 403, 302, 307):
-                with _sess_lock:
-                    _sess = None
-        except requests.RequestException:
-            if attempt == 2:
-                raise
-    raise RuntimeError("NSE API unreachable")
+def upstox_headers():
+    tok = get_upstox_token()
+    if not tok:
+        return None
+    return {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {tok}",
+    }
+
+
+def upstox_instrument_key(symbol):
+    sym = (symbol or "NIFTY").upper().strip()
+    if "|" in sym:
+        return sym
+    if sym in YAHOO_TO_UPSTOX:
+        return YAHOO_TO_UPSTOX[sym]
+    if sym in UPSTOX_INSTRUMENT_MAP:
+        return UPSTOX_INSTRUMENT_MAP[sym]
+    if sym.endswith(".NS"):
+        base = sym[:-3]
+        if base in UPSTOX_INSTRUMENT_MAP:
+            return UPSTOX_INSTRUMENT_MAP[base]
+    return None
 
 
 def upcoming_tuesdays(count=8):
@@ -67,6 +102,116 @@ def upcoming_tuesdays(count=8):
     days_ahead = (1 - today.weekday()) % 7
     first = today + timedelta(days=days_ahead)
     return [(first + timedelta(days=7 * i)).strftime("%d-%b-%Y") for i in range(count)]
+
+
+def _fmt_dd_mmm_yyyy(iso_date):
+    try:
+        return datetime.strptime(iso_date[:10], "%Y-%m-%d").strftime("%d-%b-%Y")
+    except Exception:
+        return iso_date
+
+
+def _fmt_yyyy_mm_dd(d_str):
+    if not d_str:
+        return None
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(d_str.strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def upstox_fetch_chain(symbol, expiry=None):
+    hdrs = upstox_headers()
+    ikey = upstox_instrument_key(symbol)
+    if not hdrs or not ikey:
+        raise RuntimeError("Upstox token or instrument key unavailable")
+
+    c_resp = requests.get(
+        "https://api.upstox.com/v2/option/contract",
+        params={"instrument_key": ikey},
+        headers=hdrs,
+        timeout=12,
+    )
+    if c_resp.status_code != 200:
+        raise RuntimeError(f"Upstox contracts HTTP {c_resp.status_code}")
+    c_data = c_resp.json().get("data") or []
+    iso_dates = sorted({item.get("expiry") for item in c_data if item.get("expiry")})
+    if not iso_dates:
+        raise RuntimeError("No Upstox expiry dates found")
+
+    dates = [_fmt_dd_mmm_yyyy(d) for d in iso_dates]
+    target_iso = _fmt_yyyy_mm_dd(expiry)
+    if target_iso not in iso_dates:
+        target_iso = iso_dates[0]
+    near = _fmt_dd_mmm_yyyy(target_iso)
+
+    oc_resp = requests.get(
+        "https://api.upstox.com/v2/option/chain",
+        params={"instrument_key": ikey, "expiry_date": target_iso},
+        headers=hdrs,
+        timeout=12,
+    )
+    if oc_resp.status_code != 200:
+        raise RuntimeError(f"Upstox option chain HTTP {oc_resp.status_code}")
+    oc_list = oc_resp.json().get("data") or []
+    if not oc_list:
+        raise RuntimeError("Empty Upstox option chain")
+
+    spot = None
+    rows = []
+
+    def map_upstox_leg(opt, spot_val):
+        if not opt:
+            return {}
+        md = opt.get("market_data") or {}
+        gk = opt.get("option_greeks") or {}
+        ltp = float(md.get("ltp") or 0)
+        close_px = float(md.get("close_price") or ltp)
+        bid = float(md.get("bid_price") or ltp)
+        ask = float(md.get("ask_price") or ltp)
+        oi = int(md.get("oi") or 0)
+        prev_oi = int(md.get("prev_oi") or oi)
+        chg_oi = oi - prev_oi
+        iv = float(gk.get("iv") or 13.5)
+        pct = round(((ltp - close_px) / close_px * 100.0), 2) if close_px > 0 else 0.0
+        return {
+            "lastPrice": ltp,
+            "buyPrice1": bid,
+            "sellPrice1": ask,
+            "openInterest": oi,
+            "changeinOpenInterest": chg_oi,
+            "impliedVolatility": iv,
+            "PChange": pct,
+            "underlyingValue": spot_val,
+        }
+
+    for item in oc_list:
+        if spot is None and item.get("underlying_spot_price"):
+            spot = float(item["underlying_spot_price"])
+    if not spot:
+        closes = yahoo_closes(symbol)
+        spot = float(closes[-1]) if closes else 25800.0
+
+    for item in oc_list:
+        k = item.get("strike_price")
+        if k is None:
+            continue
+        ce_obj = item.get("call_options") or {}
+        pe_obj = item.get("put_options") or {}
+        rows.append({
+            "strikePrice": float(k) if float(k) % 1 != 0 else int(k),
+            "CE": map_upstox_leg(ce_obj, spot),
+            "PE": map_upstox_leg(pe_obj, spot),
+        })
+
+    rec = {
+        "underlyingValue": spot,
+        "data": rows,
+        "timestamp": datetime.now().strftime("%d-%b-%Y %H:%M:%S") + " (Upstox Live)",
+    }
+    return dates, near, rec
 
 
 def groww_fallback_chain(symbol, expiry=None):
@@ -80,7 +225,7 @@ def groww_fallback_chain(symbol, expiry=None):
             pass
     raw = {}
     try:
-        r = requests.get(url, params=params, headers=YUA, timeout=15)
+        r = requests.get(url, params=params, headers=YUA, timeout=12)
         if r.status_code == 200:
             raw = r.json()
     except Exception:
@@ -161,23 +306,13 @@ def groww_fallback_chain(symbol, expiry=None):
     return dates, {
         "underlyingValue": spot,
         "data": rows,
-        "timestamp": datetime.now().strftime("%d-%b-%Y %H:%M:%S") + " (Fallback Feed)"
+        "timestamp": datetime.now().strftime("%d-%b-%Y %H:%M:%S") + " (Backup Feed)"
     }
 
 
 def fetch_chain_with_fallback(symbol, expiry=None):
     try:
-        data = nse_get("https://www.nseindia.com/api/option-chain-contract-info", {"symbol": symbol})
-        dates = data.get("expiryDates") or []
-        if not dates:
-            raise RuntimeError("No expiry dates returned by NSE")
-        near = expiry if expiry in dates else dates[0]
-        kind = "Indices" if symbol in INDEX_SYMBOLS else "equities"
-        params = {"type": kind, "symbol": symbol, "expiry": near}
-        rec = nse_get("https://www.nseindia.com/api/option-chain-v3", params).get("records", {})
-        if not rec.get("data"):
-            raise RuntimeError("Empty NSE chain")
-        return dates, near, rec
+        return upstox_fetch_chain(symbol, expiry)
     except Exception:
         dates, rec = groww_fallback_chain(symbol, expiry)
         near = expiry if expiry in dates else dates[0]
@@ -212,12 +347,28 @@ def rows_to_grid(rec):
 
 
 def yahoo_closes(symbol):
+    hdrs = upstox_headers()
+    ikey = upstox_instrument_key(symbol)
+    if hdrs and ikey:
+        try:
+            to_dt = date.today().strftime("%Y-%m-%d")
+            from_dt = (date.today() - timedelta(days=190)).strftime("%Y-%m-%d")
+            u = f"https://api.upstox.com/v3/historical-candle/{requests.utils.quote(ikey, safe='')}/days/1/{to_dt}/{from_dt}"
+            r = requests.get(u, headers=hdrs, timeout=12)
+            if r.status_code == 200:
+                candles = (r.json().get("data") or {}).get("candles") or []
+                if candles:
+                    candles_sorted = sorted(candles, key=lambda c: c[0])
+                    return [float(c[4]) for c in candles_sorted if len(c) > 4 and c[4] is not None]
+        except Exception:
+            pass
+
     ys = YAHOO_MAP.get(symbol) or f"{symbol}.NS"
     r = requests.get(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{ys}",
         params={"range": "6mo", "interval": "1d"},
         headers=YUA,
-        timeout=15
+        timeout=12
     )
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
@@ -731,7 +882,7 @@ def api_screener():
     now = time.time()
     with _cache_lock:
         hit = _cache.get("SCREENER")
-        if hit and not force and now - hit[0] < 300:
+        if hit and not force and now - hit[0] < 120:
             return jsonify(hit[1])
     rows, errors = [], []
     for sym in SCREENER_LIST:
@@ -763,6 +914,16 @@ def home():
     return send_from_directory(app.static_folder, "index.html")
 
 
+@app.route("/api/health")
+def api_health():
+    return jsonify({
+        "ok": True,
+        "upstox_configured": bool(get_upstox_token()),
+        "live_stream": "/api/live",
+        "time": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
+    })
+
+
 @app.route("/api/analyze")
 def api_analyze():
     symbol = (request.args.get("symbol") or "NIFTY").upper().strip()
@@ -772,7 +933,7 @@ def api_analyze():
     ckey = f"{symbol}|{expiry}"
     with _cache_lock:
         hit = _cache.get(ckey)
-        if hit and not force and now - hit[0] < 15:
+        if hit and not force and now - hit[0] < 2:
             return jsonify(hit[1])
     try:
         out = analyze(symbol, expiry)
@@ -784,14 +945,125 @@ def api_analyze():
     return jsonify(out)
 
 
+@app.route("/api/live")
+def api_live():
+    symbol = (request.args.get("symbol") or "NIFTY").upper().strip()
+    expiry = (request.args.get("expiry") or "").strip() or None
+    try:
+        interval = max(1.0, min(10.0, float(request.args.get("interval") or 2.0)))
+    except ValueError:
+        interval = 2.0
+
+    def event_stream():
+        while True:
+            try:
+                out = analyze(symbol, expiry)
+                out["ok"] = True
+                out["stream"] = True
+            except Exception as e:
+                out = {"ok": False, "symbol": symbol, "error": str(e)}
+            yield f"data: {json.dumps(out)}\n\n"
+            time.sleep(interval)
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    }
+    return Response(stream_with_context(event_stream()), mimetype="text/event-stream", headers=headers)
+
+
+def _upstox_to_yahoo_chart(sym_label, candles):
+    candles_sorted = sorted(candles, key=lambda c: c[0])
+    ts_list, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    for c in candles_sorted:
+        if len(c) < 5:
+            continue
+        t_raw = c[0]
+        try:
+            if isinstance(t_raw, (int, float)):
+                epoch = int(t_raw / 1000) if t_raw > 1e11 else int(t_raw)
+            else:
+                epoch = int(datetime.fromisoformat(str(t_raw)).timestamp())
+        except Exception:
+            continue
+        ts_list.append(epoch)
+        opens.append(float(c[1]))
+        highs.append(float(c[2]))
+        lows.append(float(c[3]))
+        closes.append(float(c[4]))
+        vols.append(int(c[5]) if len(c) > 5 and c[5] is not None else 0)
+
+    last_px = closes[-1] if closes else 0
+    prev_px = closes[0] if closes else last_px
+    return {
+        "chart": {
+            "result": [{
+                "meta": {
+                    "symbol": sym_label,
+                    "regularMarketPrice": last_px,
+                    "previousClose": prev_px,
+                    "chartPreviousClose": prev_px,
+                },
+                "timestamp": ts_list,
+                "indicators": {
+                    "quote": [{
+                        "open": opens,
+                        "high": highs,
+                        "low": lows,
+                        "close": closes,
+                        "volume": vols,
+                    }]
+                }
+            }],
+            "error": None
+        }
+    }
+
+
 @app.route("/api/yahoo")
 def api_yahoo():
     sym = (request.args.get("symbol") or "^NSEI").strip()
     rng = (request.args.get("range") or "5d").strip()
     ivl = (request.args.get("interval") or "1m").strip()
+
+    hdrs = upstox_headers()
+    ikey = upstox_instrument_key(sym)
+    if hdrs and ikey:
+        try:
+            unit, step_num = ("minutes", "1")
+            if ivl.endswith("m"):
+                unit, step_num = "minutes", ivl[:-1] or "1"
+            elif ivl.endswith("h"):
+                unit, step_num = "hours", ivl[:-1] or "1"
+            elif ivl.endswith("d"):
+                unit, step_num = "days", ivl[:-1] or "1"
+
+            q_ikey = requests.utils.quote(ikey, safe="")
+            combined = []
+
+            if unit in ("minutes", "hours"):
+                days_back = 7 if rng in ("5d", "7d", "1mo") else 2
+                to_dt = (date.today() - timedelta(days=1)).strftime("%Y-%m-%d")
+                from_dt = (date.today() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+                h_url = f"https://api.upstox.com/v3/historical-candle/{q_ikey}/{unit}/{step_num}/{to_dt}/{from_dt}"
+                hr = requests.get(h_url, headers=hdrs, timeout=10)
+                if hr.status_code == 200:
+                    combined.extend((hr.json().get("data") or {}).get("candles") or [])
+
+            i_url = f"https://api.upstox.com/v3/historical-candle/intraday/{q_ikey}/{unit}/{step_num}"
+            ir = requests.get(i_url, headers=hdrs, timeout=10)
+            if ir.status_code == 200:
+                combined.extend((ir.json().get("data") or {}).get("candles") or [])
+
+            if combined:
+                return jsonify(_upstox_to_yahoo_chart(sym, combined))
+        except Exception:
+            pass
+
     try:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
-        r = requests.get(url, params={"range": rng, "interval": ivl}, headers=YUA, timeout=15)
+        r = requests.get(url, params={"range": rng, "interval": ivl}, headers=YUA, timeout=12)
         return jsonify(r.json())
     except Exception as e:
         return jsonify({"chart": {"error": str(e)}}), 502
@@ -800,11 +1072,33 @@ def api_yahoo():
 @app.route("/api/history")
 def api_history():
     dt_str = (request.args.get("date") or "").strip()
+    sym = (request.args.get("symbol") or "NIFTY").strip()
+    hdrs = upstox_headers()
+    ikey = upstox_instrument_key(sym)
+    if hdrs and ikey and dt_str:
+        try:
+            q_ikey = requests.utils.quote(ikey, safe="")
+            u = f"https://api.upstox.com/v3/historical-candle/{q_ikey}/minutes/1/{dt_str}/{dt_str}"
+            r = requests.get(u, headers=hdrs, timeout=10)
+            if r.status_code == 200:
+                raw_c = (r.json().get("data") or {}).get("candles") or []
+                if raw_c:
+                    candles = []
+                    for c in sorted(raw_c, key=lambda x: x[0]):
+                        t_raw = c[0]
+                        epoch = int(t_raw / 1000) if isinstance(t_raw, (int, float)) and t_raw > 1e11 else (
+                            int(t_raw) if isinstance(t_raw, (int, float)) else int(datetime.fromisoformat(str(t_raw)).timestamp())
+                        )
+                        candles.append([epoch, round(float(c[4]), 2)])
+                    return jsonify({"ok": True, "date": dt_str, "candles": candles})
+        except Exception:
+            pass
+
     try:
         target_d = datetime.strptime(dt_str, "%Y-%m-%d").date()
         t1 = int(datetime(target_d.year, target_d.month, target_d.day, 0, 0).timestamp()) - 19800
         t2 = t1 + 86400
-        u = f"https://query2.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1m&period1={t1}&period2={t2}"
+        u = f"https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1m&period1={t1}&period2={t2}"
         r = requests.get(u, headers=YUA, timeout=12).json()
         res = r["chart"]["result"][0]
         ts = res["timestamp"]
