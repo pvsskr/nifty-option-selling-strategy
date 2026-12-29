@@ -22,6 +22,11 @@ button:disabled{opacity:.5;cursor:wait}
 .lbl{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.6px}
 .switch{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
 input[type=checkbox]{accent-color:var(--blu);width:15px;height:15px}
+.live-pill{display:inline-flex;align-items:center;gap:6px;background:#12381f;color:#4ade80;border:1px solid #1d5c33;border-radius:20px;padding:4px 10px;font-size:11px;font-weight:700;letter-spacing:.4px}
+.live-pill.off{background:#3d1518;color:#f87171;border-color:#7f1d1d}
+.live-dot{width:8px;height:8px;border-radius:50%;background:#22c55e;animation:pulse 1.2s infinite}
+.live-pill.off .live-dot{background:#ef4444;animation:none}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
 main{max-width:1280px;margin:0 auto;padding:18px 22px}
 .grid{display:grid;gap:14px}
 .top{grid-template-columns:340px 1fr 1fr;margin-bottom:14px}
@@ -32,7 +37,7 @@ main{max-width:1280px;margin:0 auto;padding:18px 22px}
 .b-neu{background:#17324a;color:#60a5fa}.b-vol{background:#3a2a10;color:#fbbf24}
 .gauge{position:relative;height:14px;border-radius:8px;margin:14px 0 4px;
  background:linear-gradient(90deg,#ef4444,#f59e0b 35%,#3b82f6 50%,#f59e0b 65%,#22c55e)}
-.needle{position:absolute;top:-5px;width:4px;height:24px;background:#fff;border-radius:2px;box-shadow:0 0 6px #000;transition:left .5s}
+.needle{position:absolute;top:-5px;width:4px;height:24px;background:#fff;border-radius:2px;box-shadow:0 0 6px #000;transition:left .35s}
 .gscale{display:flex;justify-content:space-between;font-size:10px;color:var(--dim)}
 .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .kpi{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
@@ -99,7 +104,7 @@ table.scr td{padding:6px 8px;border-bottom:1px solid #1b2334}
 table.scr tr:hover{background:#141d2e;cursor:pointer}
 .pnl-pos{font-weight:700}
 @media print{
-  header select,header input,header button,.switch,#status,#screenerPanel,#posPanel footer{display:none!important}
+  header select,header input,header button,.switch,.live-pill,#status,#screenerPanel,#posPanel footer{display:none!important}
   body{background:#fff;color:#000}
   .panel,.card{background:#fff!important;border-color:#999!important;color:#000}
   .why,.legs td,.metric,.kpi,.lv{color:#111}
@@ -110,7 +115,7 @@ table.scr tr:hover{background:#141d2e;cursor:pointer}
 </head>
 <body>
 <header>
-  <div class="logo">⚡ Options Strategy Radar<small>Live NSE market-view → strategy engine</small></div>
+  <div class="logo">⚡ Options Strategy Radar<small>Upstox real-time stream → strategy engine</small></div>
   <select id="symSel">
     <option>NIFTY</option><option>BANKNIFTY</option><option>FINNIFTY</option>
     <option>MIDCPNIFTY</option><option>SENSEX</option>
@@ -123,7 +128,7 @@ table.scr tr:hover{background:#141d2e;cursor:pointer}
   <button id="scrBtn" class="sec">📊 Screener</button>
   <button id="pdfBtn" class="sec">📄 Export PDF</button>
   <label class="switch"><input type="checkbox" id="alertChk"> 🔔 View-change alerts</label>
-  <label class="switch"><input type="checkbox" id="autoChk" checked> Auto-refresh 60s</label>
+  <span id="livePill" class="live-pill"><span class="live-dot"></span><span id="liveTxt">LIVE STREAM</span></span>
   <label class="switch">Lot <input id="lotInp" class="lotinp" type="number" min="1"></label>
   <span id="status"></span>
 </header>
@@ -162,30 +167,85 @@ table.scr tr:hover{background:#141d2e;cursor:pointer}
   <section class="grid"><div class="panel"><div class="oiwrap" id="oiChart"></div></div></section>
   <h2 style="margin:20px 0 10px">Strategy Playbook <span>highlighted = fits current market view</span></h2>
   <section class="grid refgrid" id="refTables"></section>
-  <footer>Data: NSE option chain + trend history · Educational tool, not investment advice · M·Alpha · KHUSHAL JAIN</footer>
+  <footer>Data: Upstox Live Stream + trend history · Educational tool, not investment advice · M·Alpha · KHUSHAL JAIN</footer>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let cur='NIFTY',autoT=null,lot=75;
+let cur='NIFTY',liveSource=null,lot=75,clockTimer=null;
 const inr=v=>v==null?'—':'₹'+Math.round(v).toLocaleString('en-IN');
 const num=v=>v==null?'—':Number(v).toLocaleString('en-IN');
 
+function istClock(){
+  return new Date().toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour12:true});
+}
+
+function setLiveState(connected){
+  const pill=$('livePill'),txt=$('liveTxt');
+  if(connected){
+    pill.classList.remove('off');
+    txt.textContent='LIVE · '+istClock()+' IST';
+  }else{
+    pill.classList.add('off');
+    txt.textContent='RECONNECTING…';
+  }
+}
+
+function startClock(){
+  clearInterval(clockTimer);
+  clockTimer=setInterval(()=>{
+    if(liveSource&&liveSource.readyState===EventSource.OPEN){
+      $('liveTxt').textContent='LIVE · '+istClock()+' IST';
+    }
+  },1000);
+}
+
+function startLiveStream(){
+  if(liveSource){
+    try{liveSource.close();}catch(e){}
+    liveSource=null;
+  }
+  const exp=$('expSel').value?'&expiry='+encodeURIComponent($('expSel').value):'';
+  const url='/api/live?symbol='+encodeURIComponent(cur)+exp+'&interval=1';
+  setLiveState(false);
+  liveSource=new EventSource(url);
+  liveSource.onopen=()=>{
+    setLiveState(true);
+  };
+  liveSource.onmessage=(ev)=>{
+    try{
+      const d=JSON.parse(ev.data);
+      if(!d.ok){
+        $('errBox').innerHTML='<div class="panel err">⚠ '+(d.error||'stream error')+'</div>';
+        return;
+      }
+      setLiveState(true);
+      render(d);
+      $('status').textContent='live tick '+istClock()+' IST';
+      $('errBox').innerHTML='';
+    }catch(e){}
+  };
+  liveSource.onerror=()=>{
+    setLiveState(false);
+  };
+}
+
 async function load(force){
   $('goBtn').disabled=true;
-  $('status').innerHTML='<span class="spin"></span>analyzing '+cur+'…';
+  $('status').innerHTML='<span class="spin"></span>connecting live stream for '+cur+'…';
   try{
     const exp=$('expSel').value?'&expiry='+encodeURIComponent($('expSel').value):'';
-    const r=await fetch('/api/analyze?symbol='+cur+exp+(force?'&force=1':''));
+    const r=await fetch('/api/analyze?symbol='+encodeURIComponent(cur)+exp+(force?'&force=1':''));
     const d=await r.json();
     if(!d.ok) throw new Error(d.error||'analysis failed');
     render(d);
-    $('status').textContent='updated '+new Date().toLocaleTimeString();
+    $('status').textContent='live tick '+istClock()+' IST';
     $('errBox').innerHTML='';
   }catch(e){
     $('status').textContent='error';
     $('errBox').innerHTML='<div class="panel err">⚠ '+e.message+' — click Analyze to retry.</div>';
   }
   $('goBtn').disabled=false;
+  startLiveStream();
 }
 
 function viewMeta(v){return{bullish:['Bullish','b-bull','f-rec'],bearish:['Bearish','b-bear','f-avoid'],
@@ -197,9 +257,10 @@ function render(d){
   maybeAlert(d);
   renderPos(d);
   const es=$('expSel');
+  const prevExp=es.value;
   es.hidden=false;
   es.innerHTML=(d.expiry_dates||[]).map(x=>`<option ${x===d.expiry?'selected':''}>${x}</option>`).join('');
-  es.onchange=()=>load(false);
+  es.onchange=()=>load(true);
   if(d.lot&&d.lot!==lot&&!$('lotInp').dataset.touched){lot=d.lot;}
   $('lotInp').value=lot;
   const[name,cls]=viewMeta(d.view);
@@ -226,7 +287,6 @@ function render(d){
 
   $('reasons').innerHTML=(d.reasons||[]).map(r=>'<li>'+r+'</li>').join('');
 
-  const recs=d.strategies.filter(s=>s.fit==='recommended');
   $('recNote').textContent='· '+d.symbol+' '+d.expiry+' · view: '+name.toLowerCase()+
     ' · ₹ figures at '+lot+'/lot (edit in header)';
 
@@ -271,14 +331,10 @@ function render(d){
       <span style="color:${r.pe_chg>0?'#4ade80':'#64748b'}"><span class="lab ${labC[r.pe_lab]||'lb-none'}">${labT[r.pe_lab]||''}</span> ${(r.pe_oi/1000).toFixed(1)}k</span></div>`).join('');
 
   const groups=[
-    ['Bullish — market up',['bull_call_spread','Covered Call','Long Call']],
-    ['Bearish — market down',['bear_call_spread','Bear Put Spread','Protective Put']],
+    ['Bullish — market up',['bull_call_spread','Covered Call','Long Call','covered_call','long_call']],
+    ['Bearish — market down',['bear_call_spread','bear_put_spread','protective_put']],
     ['Neutral / Sideways — range',['short_straddle','short_strangle','iron_condor','iron_butterfly']],
     ['Volatile — big event move',['long_straddle','long_strangle']]];
-  const keyName={bull_call_spread:'Bull Call Spread',long_call:'Long Call',covered_call:'Covered Call',
-    bear_put_spread:'Bear Put Spread',bear_call_spread:'Bear Call Spread',protective_put:'Protective Put',
-    short_straddle:'Short Straddle',short_strangle:'Short Strangle',iron_condor:'Iron Condor',
-    iron_butterfly:'Iron Butterfly',long_straddle:'Long Straddle',long_strangle:'Long Strangle'};
   $('refTables').innerHTML=groups.map(([title,keys])=>{
     const rows=d.strategies.filter(s=>keys.includes(s.key)).map(s=>{
       const hot=s.fit==='recommended';
@@ -355,11 +411,11 @@ function renderPos(d){
   }).join('');
 }
 function jumpTo(sym,exp){$('symCustom').value='';$('symSel').value=sym;cur=sym;
-  const go=()=>{if([...$('expSel').options].some(o=>o.value===exp)){$('expSel').value=exp;load(false);}};
-  load(false);setTimeout(go,1200);}
+  const go=()=>{if([...$('expSel').options].some(o=>o.value===exp)){$('expSel').value=exp;load(true);}};
+  load(true);setTimeout(go,1200);}
 async function runScreener(){
   $('screenerPanel').style.display='';
-  $('scrTable').innerHTML='<tr><td style="color:var(--dim)">⏳ scanning 20 F&O symbols (1 request each, ~30–60s)…</td></tr>';
+  $('scrTable').innerHTML='<tr><td style="color:var(--dim)">⏳ scanning 20 F&O symbols…</td></tr>';
   try{
     const r=await fetch('/api/screener?force=1');const d=await r.json();
     if(!d.ok)throw new Error(d.error||'screener failed');
@@ -373,18 +429,18 @@ async function runScreener(){
   }catch(e){$('scrTable').innerHTML='<tr><td class="err">⚠ '+e.message+'</td></tr>';}
 }
 function pick(sym){$('symCustom').value='';$('symSel').value=sym;setSym(sym);}
-function setSym(sym){cur=sym.toUpperCase().trim();$('expSel').value='';localStorage.setItem('radar_sym',cur);load(false);}
+function setSym(sym){cur=sym.toUpperCase().trim();$('expSel').value='';localStorage.setItem('radar_sym',cur);load(true);}
 $('scrBtn').onclick=runScreener;
 $('pdfBtn').onclick=()=>{renderPos(lastD);window.print();};
 $('alertChk').onchange=e=>{if(e.target.checked&&'Notification' in window&&Notification.permission==='default')Notification.requestPermission();};
 $('goBtn').onclick=()=>{const c=$('symCustom').value.trim();setSym(c||$('symSel').value);};
 $('symSel').onchange=()=>{$('symCustom').value='';setSym($('symSel').value);};
 $('symCustom').onkeydown=e=>{if(e.key==='Enter'){$('goBtn').click();}};
-$('lotInp').oninput=e=>{lot=Math.max(1,+e.target.value||1);e.target.dataset.touched=1;load(false);};
-$('autoChk').onchange=()=>{schedule();};
-function schedule(){clearInterval(autoT);if($('autoChk').checked)autoT=setInterval(()=>load(true),60000);}
+$('lotInp').oninput=e=>{lot=Math.max(1,+e.target.value||1);e.target.dataset.touched=1;if(lastD)render(lastD);};
+window.addEventListener('beforeunload',()=>{if(liveSource)liveSource.close();});
 const saved=localStorage.getItem('radar_sym');if(saved){cur=saved;$('symSel').value=saved;}
-schedule();load(false);
+startClock();
+load(true);
 </script>
 </body>
 </html>

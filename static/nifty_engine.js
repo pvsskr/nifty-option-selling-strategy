@@ -1,7 +1,7 @@
 const BASE_LOT = 65, SL_PTS = 10, TG_PTS = 999, MIN_TRADES = 2, MAX_TRADES = 5;
 let latestData = null;
-
-let nextScanAt = Date.now() + 15000;
+let liveStream = null;
+let streamConnected = false;
 let preAlertPlayed = false;
 
 function getCountdownText(d) {
@@ -11,21 +11,22 @@ function getCountdownText(d) {
   const secsNow = ist.getHours() * 3600 + ist.getMinutes() * 60 + ist.getSeconds();
   const startSecs = 9 * 3600 + 25 * 60; // 09:25:00 IST
   const endSecs = 15 * 3600 + 10 * 60;  // 15:10:00 IST
+  const clockStr = ist.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
 
   if (day >= 1 && day <= 5 && secsNow < startSecs) {
     const rem = startSecs - secsNow;
     const h = Math.floor(rem / 3600);
     const m = Math.floor((rem % 3600) / 60);
     const s = rem % 60;
-    return `⏳ Market scan starts in <b>${h}h ${String(m).padStart(2,"0")}m ${String(s).padStart(2,"0")}s</b> (09:25 AM IST)`;
+    return `🟢 <b>LIVE STREAM (${clockStr} IST)</b> · Market window opens in <b>${h}h ${String(m).padStart(2,"0")}m ${String(s).padStart(2,"0")}s</b>`;
   }
   if (day >= 1 && day <= 5 && secsNow >= startSecs && secsNow <= endSecs) {
-    const secLeft = Math.max(1, Math.ceil((nextScanAt - Date.now()) / 1000));
     const conf = d ? Number(d.confidence || 0) : 0;
+    const stDot = streamConnected ? "🟢 <b>LIVE TICK FEED</b>" : "🟡 <b>CONNECTING FEED…</b>";
     if (conf >= 35 && conf < 40) {
-      return `⚡ <b>WARMING UP (${conf}% / 40%):</b> Signal may trigger on next scan in <b>${secLeft}s</b>!`;
+      return `${stDot} (${clockStr} IST) · ⚡ <b>WARMING UP (${conf}% / 40%):</b> Signal triggers automatically at ≥40%!`;
     }
-    return `⏱️ Next live chain scan in <b>${secLeft}s</b> · Momentum: <b>${conf}%</b> (Triggers at ≥40%)`;
+    return `${stDot} (${clockStr} IST) · Momentum: <b>${conf}%</b> (Auto-triggers at ≥40%)`;
   }
   let nextOpen = new Date(ist.getTime());
   nextOpen.setHours(9, 25, 0, 0);
@@ -33,7 +34,7 @@ function getCountdownText(d) {
   while (nextOpen.getDay() === 0 || nextOpen.getDay() === 6) nextOpen.setDate(nextOpen.getDate() + 1);
   const diffS = Math.max(1, Math.floor((nextOpen - ist) / 1000));
   const dh = Math.floor(diffS / 3600), dm = Math.floor((diffS % 3600) / 60), ds = diffS % 60;
-  return `⏳ Next signal scan in <b>${dh}h ${String(dm).padStart(2,"0")}m ${String(ds).padStart(2,"0")}s</b> (09:25 AM IST)`;
+  return `🟢 <b>LIVE FEED (${clockStr} IST)</b> · Next session opens in <b>${dh}h ${String(dm).padStart(2,"0")}m ${String(ds).padStart(2,"0")}s</b>`;
 }
 
 setInterval(() => {
@@ -48,7 +49,7 @@ const calcFees = (lots) => 48 + (lots * 10);
 const dayKey = () => "n50_log_" + new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" })).toLocaleDateString("en-CA");
 const loadTrades = () => { try { return JSON.parse(localStorage.getItem(dayKey())) || []; } catch (e) { return []; } };
 const saveTrades = (arr) => localStorage.setItem(dayKey(), JSON.stringify(arr));
-const nowTime = () => new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+const nowTime = () => new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
 
 function istMinutes() {
   const ist = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
@@ -166,7 +167,7 @@ function renderUI(d, trades) {
   const sel = document.getElementById("lot-sel");
   if (sel && sel.value !== String(lots)) sel.value = String(lots);
 
-  document.getElementById("upd").textContent = `Updated ${nowTime()} · ${lots} Lot${lots>1?"s":""} (${qty} Qty)`;
+  document.getElementById("upd").textContent = `LIVE ${nowTime()} IST · ${lots} Lot${lots>1?"s":""} (${qty} Qty)`;
   document.getElementById("spot-atm").textContent = `${d.spot} (ATM ${d.atm})`;
   document.getElementById("oi-walls").textContent = `${d.support} / ${d.resistance}`;
   document.getElementById("pcr-conf").textContent = `${d.pcr} · ${d.confidence}% (${d.view_label})`;
@@ -194,8 +195,8 @@ function renderUI(d, trades) {
     badge.className = "badge b-wait"; badge.textContent = "OUTSIDE 9:25–3:10 WINDOW";
     sigArea.innerHTML = `<div class="sig-cmd" style="font-size:15px">Auto-signals active 9:25 AM – 3:10 PM IST</div><div class="tmeta">SL -${SL_PTS} pts · BE Lock +3→+1 pt · Target +${TG_PTS} pts (${lots} Lot = ${qty} Qty)</div>`;
   } else {
-    badge.className = "badge b-wait"; badge.textContent = `SCANNING (${d.confidence}% CONF)`;
-    sigArea.innerHTML = `<div class="sig-cmd" style="font-size:15px">Scanning NIFTY 50 for ≥40% Momentum...</div><div class="tmeta">SL -${SL_PTS} pts · BE Lock +3→+1 pt · Target +${TG_PTS} pts (${lots} Lot = ${qty} Qty)</div>`;
+    badge.className = "badge b-wait"; badge.textContent = `LIVE STREAM (${d.confidence}% CONF)`;
+    sigArea.innerHTML = `<div class="sig-cmd" style="font-size:15px">Streaming NIFTY 50 ticks for ≥40% Momentum...</div><div class="tmeta">SL -${SL_PTS} pts · BE Lock +3→+1 pt · Target +${TG_PTS} pts (${lots} Lot = ${qty} Qty)</div>`;
   }
 
   const logEl = document.getElementById("trade-log");
@@ -223,12 +224,42 @@ function renderUI(d, trades) {
   }).join("");
 }
 
+function handleIncomingTick(d) {
+  if (!d || !d.ok) return;
+  latestData = d;
+  const cVal = Number(d.confidence || 0);
+  if (cVal >= 35 && cVal < 40 && !preAlertPlayed) {
+    preAlertPlayed = true;
+    beepAlert();
+  } else if (cVal < 35) {
+    preAlertPlayed = false;
+  }
+  const tr = evaluateEngine(d, false);
+  if (!window._viewingPast) renderUI(d, tr);
+}
+
+function startNiftyLiveStream() {
+  if (liveStream) {
+    try { liveStream.close(); } catch (e) {}
+    liveStream = null;
+  }
+  liveStream = new EventSource("/api/live?symbol=NIFTY&interval=1");
+  liveStream.onopen = () => { streamConnected = true; };
+  liveStream.onmessage = (ev) => {
+    streamConnected = true;
+    try {
+      const d = JSON.parse(ev.data);
+      handleIncomingTick(d);
+    } catch (e) {}
+  };
+  liveStream.onerror = () => { streamConnected = false; };
+}
+
 async function pollNifty(force = false) {
   try {
     const res = await fetch("/api/analyze?symbol=NIFTY" + (force ? "&force=1" : ""));
     const d = await res.json();
-    nextScanAt = Date.now() + 15000;
-    if (d && d.ok) { latestData = d; const cVal = Number(d.confidence || 0); if (cVal >= 35 && cVal < 40 && !preAlertPlayed) { preAlertPlayed = true; beepAlert(); } else if (cVal < 35) { preAlertPlayed = false; } const tr = evaluateEngine(d, false); if (!window._viewingPast) renderUI(d, tr); }
+    handleIncomingTick(d);
   } catch (e) {}
 }
 
@@ -245,9 +276,9 @@ window.exportPDF = () => {
     if (k !== keep && k !== "n50_lots") localStorage.removeItem(k);
   });
   sessionStorage.clear();
-  pollNifty();
-  setInterval(() => { if (!document.hidden) pollNifty(false); }, 15000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollNifty(false); });
+  pollNifty(true);
+  startNiftyLiveStream();
+  window.addEventListener("beforeunload", () => { if (liveStream) liveStream.close(); });
 })();
 
 
